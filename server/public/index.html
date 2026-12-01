@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Placar Esportivo</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #060606; color: #fff;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; cursor: none; }
+  #tela { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1.2vh; padding: 1.5vh 1.5vw; box-sizing: border-box; }
+  #painel { width: 100%; max-height: 80vh; }
+  #hist { font-size: 2.6vh; letter-spacing: .15em; color: #9a9a9a; text-align: center; min-height: 3vh; }
+  #fim { display: none; font-size: 4vh; font-weight: 800; padding: .8vh 3vw; border: 2px solid #FFB000; background: rgba(255,176,0,.15); border-radius: 8px; }
+  #espera { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 5vh; letter-spacing: .3em; color: #666; background: #060606; text-align: center; }
+  #status { position: fixed; right: 12px; bottom: 10px; width: 10px; height: 10px; border-radius: 50%; background: #c62828; }
+  #status.on { background: #2e7d32; }
+</style>
+</head>
+<body>
+<div id="tela">
+  <svg id="painel" viewBox="0 0 760 430" role="img" aria-label="Placar"></svg>
+  <div id="hist"></div>
+  <div id="fim"></div>
+</div>
+<div id="espera">AGUARDANDO PARTIDA…</div>
+<div id="status" title="Conexão com o servidor"></div>
+
+<script>
+const VERMELHO = '#FF1E10', AMBAR = '#FFB000';
+const SEG = {'0':'1111110','1':'0110000','2':'1101101','3':'1111001','4':'0110011',
+             '5':'1011011','6':'1011111','7':'1110000','8':'1111111','9':'1111011','-':'0000001',' ':'0000000'};
+
+function larguraTexto(t, h) {
+  let w = 0;
+  for (let i = 0; i < t.length; i++) {
+    w += t[i] === ':' ? h * .22 : h * .62;
+    if (i < t.length - 1) w += h * .14;
+  }
+  return w;
+}
+
+function digitos(t, h, cor, ox, oy) {
+  let s = '', dx = 0;
+  const r = h * .035, m = r * 1.8, W = h * .62, meio = h / 2;
+  for (const c of t) {
+    if (c === ':') {
+      const cx = ox + dx + h * .11;
+      for (const f of [.32, .68]) s += `<circle cx="${cx}" cy="${oy + h * f}" r="${r * 1.15}" fill="${cor}"/>`;
+      dx += h * .22 + h * .14;
+      continue;
+    }
+    const seg = SEG[c] || SEG[' '];
+    const l = ox + dx + m, d = ox + dx + W - m, topo = oy + m, md = oy + meio, base = oy + h - m;
+    const linhas = [['h',l,d,topo],['v',d,topo,md],['v',d,md,base],['h',l,d,base],['v',l,md,base],['v',l,topo,md],['h',l,d,md]];
+    linhas.forEach((L, i) => {
+      for (let j = 0; j < 4; j++) {
+        const f = j / 3;
+        const x = L[0] === 'h' ? L[1] + (L[2] - L[1]) * f : L[1];
+        const y = L[0] === 'h' ? L[3] : L[2] + (L[3] - L[2]) * f;
+        s += seg[i] === '1'
+          ? `<circle cx="${x}" cy="${y}" r="${r * 1.8}" fill="${cor}" opacity=".25"/><circle cx="${x}" cy="${y}" r="${r}" fill="${cor}"/>`
+          : `<circle cx="${x}" cy="${y}" r="${r * .85}" fill="${cor}" opacity=".1"/>`;
+      }
+    });
+    dx += W + h * .14;
+  }
+  return s;
+}
+
+function caixa(x0, y, t, h, px, py, cor, ancora) {
+  const w = larguraTexto(t, h) + px * 2, bh = h + py * 2;
+  const x = ancora === 'l' ? x0 : ancora === 'r' ? x0 - w : x0 - w / 2;
+  return `<rect x="${x}" y="${y}" width="${w}" height="${bh}" rx="4" fill="#080808" stroke="#3A3A3A" stroke-width="2"/>` +
+         digitos(t, h, cor, x + px, y + py);
+}
+
+const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const rotulo = (x, y, t, fs) =>
+  `<text x="${x}" y="${y}" text-anchor="middle" font-size="${fs}" font-weight="800" letter-spacing="1.5" fill="#fff">${esc(t)}</text>`;
+
+function nomeTime(nome, x, ancora) {
+  const t = nome.toUpperCase();
+  const larguraMax = 340;
+  const ajuste = t.length * 34 > larguraMax ? ` textLength="${larguraMax}" lengthAdjust="spacingAndGlyphs"` : '';
+  return `<text x="${x}" y="396" text-anchor="${ancora}" font-size="54" font-weight="800" letter-spacing="1" fill="#fff"${ajuste}>${esc(t)}</text>`;
+}
+
+function formatarTempo(seg) {
+  const h = Math.floor(seg / 3600), m = String(Math.floor(seg % 3600 / 60)).padStart(2, '0'), s = String(seg % 60).padStart(2, '0');
+  return h > 0 ? `${h}:${m}:${s}` : `${m}:${s}`;
+}
+
+// ---------------------------------------------------------------- estado
+
+let dados = null;      // último retrato recebido
+let recebidoEm = 0;    // relógio DESTE navegador quando chegou (não usa o do celular)
+let ultimoDesenho = '';
+
+function segundosRestantes() {
+  const c = dados && dados.cronometro;
+  if (!c) return 0;
+  let seg = Math.round(c.restanteMs / 1000);
+  if (c.ativo) seg -= Math.floor((performance.now() - recebidoEm) / 1000); // mesma cadência de 1 s do app
+  return Math.max(0, seg);
+}
+
+// Regras do esporte vindas do app. Se um app antigo não enviar, deduz dos dados.
+function regrasDe(d) {
+  const r = d.regras || {};
+  const modo = r.modo || (d.cronometro ? 'tempo' : 'sets');
+  return {
+    modo,
+    rotuloPontos: String(r.rotuloPontos || (d.esporte === 'tenis' ? 'games' : 'pontos')).toUpperCase(),
+    rotuloPeriodo: String(r.rotuloPeriodo || (d.esporte === 'basquete' ? 'Período' : 'Tempo')).toUpperCase(),
+    usaFaltas: r.usaFaltas !== undefined ? !!r.usaFaltas : modo === 'tempo',
+  };
+}
+
+function desenhar() {
+  if (!dados) return;
+  const d = dados, R = regrasDe(d);
+  const seg = segundosRestantes();
+  const esgotado = R.modo === 'tempo' && d.cronometro && (d.cronometro.esgotado || (d.cronometro.ativo && seg === 0));
+  const chave = JSON.stringify([d, R.modo === 'tempo' ? seg : 0, esgotado]);
+  if (chave === ultimoDesenho) return;
+  ultimoDesenho = chave;
+
+  const temLateral = R.modo === 'sets' || R.usaFaltas;
+  const rotLateral = R.modo === 'sets' ? 'SETS' : 'FALTAS';
+  const lateralA = R.modo === 'sets' ? d.timeA.sets : d.timeA.faltas;
+  const lateralB = R.modo === 'sets' ? d.timeB.sets : d.timeB.faltas;
+
+  let rotCentro = null, valorCentro = 0;
+  if (R.modo === 'tempo') { rotCentro = R.rotuloPeriodo; valorCentro = d.periodo; }
+  else if (R.modo === 'sets') { rotCentro = 'SET'; valorCentro = d.setAtual; }
+
+  let s = '<rect x="1" y="1" width="758" height="428" rx="6" fill="#111" stroke="#2E2E2E" stroke-width="2"/>';
+  for (const [x, y] of [[10,10],[750,10],[10,420],[750,420]]) s += `<circle cx="${x}" cy="${y}" r="6" fill="#2B2B2B" stroke="#4A4A4A"/>`;
+
+  if (temLateral) {
+    s += rotulo(101, 66, rotLateral, 25) + caixa(101, 76, String(lateralA), 58, 18, 14, VERMELHO, 'c');
+    s += rotulo(659, 66, rotLateral, 25) + caixa(659, 76, String(lateralB), 58, 18, 14, VERMELHO, 'c');
+  }
+
+  if (R.modo === 'tempo') {
+    s += `<text x="380" y="40" text-anchor="middle" font-size="13" font-weight="700" letter-spacing="4" fill="#9a9a9a">PLACAR ESPORTIVO</text>`;
+    s += caixa(380, 52, formatarTempo(seg), 72, 22, 16, esgotado ? VERMELHO : AMBAR, 'c');
+  } else {
+    const nome = String(d.esporteNome || '').toUpperCase();
+    const ajuste = nome.length * 34 > 380 ? ` textLength="380" lengthAdjust="spacingAndGlyphs"` : '';
+    s += `<text x="380" y="118" text-anchor="middle" font-size="44" font-weight="800" letter-spacing="8" fill="${AMBAR}"${ajuste}>${esc(nome)}</text>`;
+  }
+
+  s += rotulo(124, 203, R.rotuloPontos, 28) + caixa(26, 212, String(d.timeA.pontos).padStart(3, '0'), 84, 18, 14, VERMELHO, 'l');
+  s += rotulo(636, 203, R.rotuloPontos, 28) + caixa(734, 212, String(d.timeB.pontos).padStart(3, '0'), 84, 18, 14, VERMELHO, 'r');
+  if (rotCentro) s += rotulo(380, 247, rotCentro, 25) + caixa(380, 256, String(valorCentro), 50, 16, 12, VERMELHO, 'c');
+  s += nomeTime(d.timeA.nome, 26, 'start') + nomeTime(d.timeB.nome, 734, 'end');
+
+  document.getElementById('painel').innerHTML = s;
+  document.getElementById('hist').textContent =
+    (d.historicoSets || []).map((v, i) => `SET ${i + 1}: ${v}`).join('   •   ');
+  const fim = document.getElementById('fim');
+  fim.style.display = d.jogoFinalizado ? 'block' : 'none';
+  fim.textContent = d.mensagemFinal || '';
+  document.getElementById('espera').style.display = 'none';
+}
+
+// ------------------------------------------------------------ conexão
+
+const bolinha = document.getElementById('status');
+function conectar() {
+  const fonte = new EventSource('/events');
+  fonte.onopen = () => bolinha.classList.add('on');
+  fonte.onerror = () => bolinha.classList.remove('on'); // o navegador reconecta sozinho
+  fonte.onmessage = (e) => {
+    try { dados = JSON.parse(e.data); recebidoEm = performance.now(); desenhar(); } catch (_) {}
+  };
+}
+conectar();
+setInterval(desenhar, 250); // só redesenha quando o texto do tempo muda
+
+// Tela cheia ao tocar/clicar (útil em TV com mouse ou controle)
+document.addEventListener('dblclick', () => {
+  if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
+  else document.exitFullscreen?.();
+});
+</script>
+</body>
+</html>
